@@ -16,6 +16,7 @@
 #include "uet_pkt_hdr.h"
 #include "uet_api.h"
 #include "uet_util.h"
+#include "uet_nic.h"
 
 #define UET_PDS "UET_PDS"
 
@@ -341,5 +342,14 @@ struct uet_pds {
 int uet_pds_init(struct uet_instance *uet);
 int uet_pds_rx_context(struct uet_ep *ep, const void *frame, size_t len);
 bool uet_ep_context_matches(struct uet_ep *ep, struct uet_parsed_pkt *pp);
+
+struct uet_pds_tx_batch {
+	uint32_t tokens[UET_NIC_TX_BATCH_MAX];
+	size_t count;
+};
+
+/* Collect a submission or a progression pass on the owning context. */
+bool uet_pds_tx_batch_begin(struct uet_ep *ep, struct uet_pds_tx_batch *batch);
+void uet_pds_tx_batch_end(struct uet_ep *ep, struct uet_pds_tx_batch *batch);
 
 #endif /* _UET_PDS_H_ */

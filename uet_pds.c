@@ -243,6 +243,8 @@ struct uet_pds_pool {
 };
 
 struct uet_pds_state {
+	struct uet_nic_tx_batch_ops tx_batch_ops; /* registered on the instance */
+	struct uet_pds_tx_batch *tx_batch;        /* active on the context owner */
 	struct uet_pds_pool   *pool;
 	struct uet_ep         *context; /* NULL for the ordinary instance path */
 	struct dlist_entry    pdc_alloc_head;
@@ -452,11 +454,58 @@ static int uet_pds_acquire_tx(struct uet_nic *nic, const void *payload,
 	return nic->nic_tx_acquire(nic, capacity, buffer);
 }
 
+int uet_pds_set_tx_batch_ops(struct uet_instance *uet,
+			     const struct uet_nic_tx_batch_ops *ops)
+{
+	if (!uet || !uet->pds.state || !ops || !ops->prepare || !ops->submit ||
+	    !uet->nic.nic_tx_acquire || !uet->nic.nic_tx_cancel)
+		return -EINVAL;
+	if (uet->ep_hash_table || uet->context_parent)
+		return -EBUSY;
+
+	uet->pds.state->tx_batch_ops = *ops;
+	return 0;
+}
+
+static inline void uet_pds_flush_tx_batch(struct uet_instance *uet,
+					  struct uet_pds_tx_batch *batch)
+{
+	if (batch && batch->count) {
+		uet->pds.state->tx_batch_ops.submit(UET_NIC(uet), batch->tokens,
+						  batch->count);
+		batch->count = 0;
+	}
+}
+
+bool uet_pds_tx_batch_begin(struct uet_ep *ep, struct uet_pds_tx_batch *batch)
+{
+	struct uet_instance *uet = ep->uet_domain->uet;
+	struct uet_pds_state *state = ep->pds;
+
+	if (!state || !uet->pds.state || !uet->pds.state->tx_batch_ops.prepare)
+		return false;
+
+	assert(!state->tx_batch);
+	batch->count = 0;
+	state->tx_batch = batch;
+	return true;
+}
+
+void uet_pds_tx_batch_end(struct uet_ep *ep, struct uet_pds_tx_batch *batch)
+{
+	struct uet_pds_state *state = ep->pds;
+
+	assert(state->tx_batch == batch);
+	state->tx_batch = NULL;
+	uet_pds_flush_tx_batch(ep->uet_domain->uet, batch);
+}
+
 static int uet_pds_send_pkt(struct uet_instance *uet, struct uet_pdc *pdc,
 			    struct uet_pdc_pkt *pdc_pkt, bool tx_pkt,
 			    bool is_rtx, struct uet_nic_tx_buffer *tx_buffer)
 {
 	struct uet_nic *nic = UET_NIC(uet);
+	struct uet_pds_tx_batch *batch = pdc->owner ? pdc->owner->tx_batch : NULL;
 	struct uet_parsed_pkt tx_pp;
 	uint8_t *pkt_buf;
 	int pkt_buf_len;
@@ -542,10 +591,23 @@ static int uet_pds_send_pkt(struct uet_instance *uet, struct uet_pdc *pdc,
 		if (tx_buffer) {
 			uet_pds_pkt_dbg(uet, pp, true, is_rtx ?
 					"TX PACKET (retransmit)" : "TX PACKET");
-			return nic->nic_tx_submit(nic, tx_buffer,
-				(uint8_t *)pp->ip - tx_buffer->data, new_pkt_len);
+			size_t ip_offset = (uint8_t *)pp->ip - tx_buffer->data;
+			if (!batch)
+				return nic->nic_tx_submit(nic, tx_buffer, ip_offset,
+							  new_pkt_len);
+
+			rc = uet->pds.state->tx_batch_ops.prepare(nic, tx_buffer,
+								 ip_offset, new_pkt_len);
+			if (rc)
+				return rc;
+			batch->tokens[batch->count++] = tx_buffer->token;
+			if (batch->count == UET_NIC_TX_BATCH_MAX)
+				uet_pds_flush_tx_batch(uet, batch);
+			return 0;
 		}
 
+		/* Preserve order when a packet uses the ordinary NIC path. */
+		uet_pds_flush_tx_batch(uet, batch);
 		if (imp_shim_is_enabled())
 			return imp_shim_tx_pkt(UET_NIC(uet), *pkt, pp->ip,
 					       new_pkt_len);
@@ -624,6 +686,7 @@ static int uet_pds_send_pkt(struct uet_instance *uet, struct uet_pdc *pdc,
 		return 0;
 	}
 
+	uet_pds_flush_tx_batch(uet, batch);
 	if (imp_shim_is_enabled())
 		return imp_shim_tx_pkt(UET_NIC(uet), new_pkt, pp->ip,
 				       new_pkt_len);

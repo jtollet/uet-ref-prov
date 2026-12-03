@@ -5835,19 +5835,25 @@ static void uet_tx_msg_try(struct uet_ep *uet_ep)
 	struct uet_ring *ring;
 	struct uet_tx_desc *tx_desc, *start_tx_desc;
 	struct uet_av_entry *av_entry;
+	struct uet_pds_tx_batch tx_batch;
+	bool batching;
 
 	ring = &uet_ep->tx_ring;
+	if (uet_ring_empty(ring))
+		return;
+
+	batching = uet_ep->parent && uet_pds_tx_batch_begin(uet_ep, &tx_batch);
 	uet_gettime(&now);
 
 	for (i = 0; i < uet_ep->num_tx_desc; i++) {
 		if (uet_ring_empty(ring))
-			return;
+			break;
 		tx_desc = ((struct uet_tx_desc_ring_entry *)
 			   ring->base)[ring->tail].tx_desc;
 		if (i == 0)
 			start_tx_desc = tx_desc;
 		else if (tx_desc == start_tx_desc)
-			return;
+			break;
 
 		if (tx_desc->pds_mode == UET_PDS_MODE_ROD) {
 			av_entry = (struct uet_av_entry *)
@@ -5901,6 +5907,9 @@ rotate_and_continue:
 			break;
 		}
 	}
+
+	if (batching)
+		uet_pds_tx_batch_end(uet_ep, &tx_batch);
 }
 
 /* age out partially received messages that have gone idle */
@@ -6606,9 +6615,16 @@ static ssize_t uet_send_req_api_common(
 	/* insert descriptor for msg in tx ring of endpoint */
 	uet_tx_desc_ring_insert(tx_desc);
 
-	/* do the send */
-	if (uet_ring_entry_cnt(&uet_ep->tx_ring) == 1)
+	/* Emit immediately when the queue was empty. */
+	if (uet_ring_entry_cnt(&uet_ep->tx_ring) == 1) {
+		struct uet_pds_tx_batch tx_batch;
+		bool batching = uet_ep->parent &&
+				uet_pds_tx_batch_begin(uet_ep, &tx_batch);
+
 		uet_tx_msg(tx_desc);
+		if (batching)
+			uet_pds_tx_batch_end(uet_ep, &tx_batch);
+	}
 
 	uet_ep->num_active_sends++;
 	av_entry->num_active_ops++;
