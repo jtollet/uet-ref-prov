@@ -4599,7 +4599,9 @@ static int uet_pds_rx_frame(struct uet_instance *uet, struct uet_ep *ep,
 		    uet_pds_context_owner(ep->parent, &pp) != ep ||
 		    !(pkt_is_ack || pkt_is_nack || pkt_is_ctrl ||
 		      (pp.pds_type == UET_PDS_TYPE_ROD_REQ &&
-		       pp.next_hdr == UET_HDR_REQ_STD && pp.ses_opcode == UET_SEND &&
+		       pp.next_hdr == UET_HDR_REQ_STD &&
+		       (pp.ses_opcode == UET_SEND ||
+			pp.ses_opcode == UET_TAGGED_SEND) &&
 		       uet_ep_context_matches(ep, &pp)))) {
 			rc = -EINVAL;
 			goto exit;

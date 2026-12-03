@@ -37,6 +37,7 @@
 #define UET_MAX_MSG_ID		0xffff
 #define UET_MAX_PEER_CONTEXTS	64
 #define UET_CONTEXT_MSG_IDS	((UET_MAX_MSG_ID + 1U) / UET_MAX_PEER_CONTEXTS)
+#define UET_CONTEXT_MAX_TAGGED_SIZE	(64 * 1024)
 #define UET_MAX_MSG_SIZE	(0xffffffff - 1)
 
 /*
