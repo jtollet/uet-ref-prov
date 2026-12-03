@@ -81,7 +81,7 @@ struct uet_nic_rx_buffer {
 };
 
 /* Private ABI shared with the VPP context adapter. */
-#define UET_NIC_TX_BUFFER_API_VERSION 1
+#define UET_NIC_TX_BUFFER_API_VERSION 2
 unsigned int uet_nic_tx_buffer_api_version(void);
 
 struct uet_nic_tx_buffer {
@@ -182,6 +182,13 @@ struct uet_nic {
 	int (*nic_tx_submit)(struct uet_nic *, struct uet_nic_tx_buffer *,
 			     size_t ip_offset, size_t frame_len);
 	void (*nic_tx_cancel)(struct uet_nic *, struct uet_nic_tx_buffer *);
+	/* Optional. Reserve a frame whose payload already resides at
+	 * buffer->data + header. Return -ENOTSUP to use ordinary TX storage.
+	 * The application payload must stay valid until transport completion.
+	 */
+	int (*nic_tx_acquire_payload)(struct uet_nic *, const void *payload,
+				      size_t header, size_t length, size_t capacity,
+				      struct uet_nic_tx_buffer *);
 };
 
 /*********************************************************************

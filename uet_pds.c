@@ -437,6 +437,21 @@ static void uet_pds_close_pdc_in_error(struct uet_instance *uet,
 /*                       Security and NIC Shim APIs                         */
 /****************************************************************************/
 
+static int uet_pds_acquire_tx(struct uet_nic *nic, const void *payload,
+			      size_t header, size_t length,
+			      struct uet_nic_tx_buffer *buffer)
+{
+	size_t capacity = header + length + CRC_LEN;
+
+	if (nic->nic_tx_acquire_payload) {
+		int rc = nic->nic_tx_acquire_payload(nic, payload, header,
+					     length, capacity, buffer);
+		if (rc != -ENOTSUP)
+			return rc;
+	}
+	return nic->nic_tx_acquire(nic, capacity, buffer);
+}
+
 static int uet_pds_send_pkt(struct uet_instance *uet, struct uet_pdc *pdc,
 			    struct uet_pdc_pkt *pdc_pkt, bool tx_pkt,
 			    bool is_rtx, struct uet_nic_tx_buffer *tx_buffer)
@@ -2143,9 +2158,8 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 		    (flags & UET_PDS_FLAG_STABLE_PAYLOAD) &&
 		    !pdc->sec_enabled && !imp_shim_is_enabled();
 	if (direct_tx) {
-		rc = uet->nic.nic_tx_acquire(&uet->nic,
-					     hdr_len + pkt_len + CRC_LEN,
-					     &tx_buffer);
+		rc = uet_pds_acquire_tx(&uet->nic, pkt, hdr_len, pkt_len,
+					&tx_buffer);
 		if (rc != 0)
 			return rc;
 		pdc_pkt = calloc(1, sizeof(*pdc_pkt) + hdr_len);
@@ -2231,7 +2245,8 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 	/* TODO: support for gather iov send */
 
 	memcpy(ses_hdr, ses, ses_len);
-	memcpy(payload, pkt, pkt_len);
+	if (payload != pkt)
+		memcpy(payload, pkt, pkt_len);
 
 	/* build the IP header */
 	if (pdc->is_ipv6) {
@@ -2406,12 +2421,15 @@ static int uet_pds_retransmit(struct uet_instance *uet, struct uet_pdc *pdc,
 	if (!hdr_len)
 		return uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, true);
 
-	rc = nic->nic_tx_acquire(nic, pdc_pkt->pkt_len + CRC_LEN, &tx_buffer);
+	size_t payload_len = pdc_pkt->pkt_len - hdr_len;
+	rc = uet_pds_acquire_tx(nic, pdc_pkt->replay_payload, hdr_len,
+				payload_len, &tx_buffer);
 	if (rc != 0)
 		return rc;
 	memcpy(tx_buffer.data, pdc_pkt->replay_header, hdr_len);
-	memcpy(tx_buffer.data + hdr_len, pdc_pkt->replay_payload,
-	       pdc_pkt->pkt_len - hdr_len);
+	if (tx_buffer.data + hdr_len != pdc_pkt->replay_payload)
+		memcpy(tx_buffer.data + hdr_len, pdc_pkt->replay_payload,
+		       payload_len);
 	rc = uet_pds_send_pkt(uet, pdc, pdc_pkt, true, true, &tx_buffer);
 	if (rc != 0)
 		nic->nic_tx_cancel(nic, &tx_buffer);

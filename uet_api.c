@@ -5646,6 +5646,19 @@ static void *gather_iov_to_buffer(
 	return pkt_buf;
 }
 
+/* Return a direct view only if a whole fragment fits in one IOV entry. */
+static void *uet_iov_slice(const struct iovec *iov, size_t count,
+			   size_t offset, size_t length)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (offset < iov[i].iov_len)
+			return length <= iov[i].iov_len - offset ?
+				(uint8_t *)iov[i].iov_base + offset : NULL;
+		offset -= iov[i].iov_len;
+	}
+	return NULL;
+}
+
 /* uet message transmission */
 static int uet_tx_msg(struct uet_tx_desc *tx_desc)
 {
@@ -5669,10 +5682,11 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
 	} else
 		flags = UET_PDS_FLAG_NONE;
 
-	if (uet_ep->uet_domain->uet->nic.nic_tx_acquire &&
-	    tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_CONTIG &&
-	    !(tx_desc->desc_flags & UET_TX_DESC_FLAG_READ_RSP) &&
-	    !(tx_desc->op_flags & FI_INJECT))
+	const struct uet_nic *nic = &uet_ep->uet_domain->uet->nic;
+	bool stable = nic->nic_tx_acquire &&
+		      !(tx_desc->desc_flags & UET_TX_DESC_FLAG_READ_RSP) &&
+		      !(tx_desc->op_flags & FI_INJECT);
+	if (stable && tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_CONTIG)
 		flags |= UET_PDS_FLAG_STABLE_PAYLOAD;
 
 	max_payload_len = uet_ep->max_payload_len;
@@ -5722,7 +5736,10 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
 			flags |= UET_PDS_FLAG_MAINTAIN_PDC;
 		}
 
+		bool free_payload = false;
+
 		if (tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_SEG) {
+			free_payload = true;
 			/* The segment walk is positioned by absolute offset
 			 * rather than by a saved offset, so it needs how far
 			 * into the message this packet starts. buf_off is
@@ -5748,11 +5765,18 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
 				goto exit;
 			}
 		} else if (tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_IOV) {
-			pkt_buf = gather_iov_to_buffer(
-					tx_desc->buf_desc.iov.iov,
-					tx_desc->buf_desc.iov.iov_count,
-					payload_len,
-					tx_desc->buf_desc.buf_off);
+			const struct iovec *iov = tx_desc->buf_desc.iov.iov;
+			size_t count = tx_desc->buf_desc.iov.iov_count;
+			size_t offset = tx_desc->buf_desc.buf_off;
+			pkt_buf = stable && pkt_len && nic->nic_tx_acquire_payload ?
+				uet_iov_slice(iov, count, offset, payload_len) : NULL;
+			if (pkt_buf) {
+				flags |= UET_PDS_FLAG_STABLE_PAYLOAD;
+			} else {
+				flags &= ~UET_PDS_FLAG_STABLE_PAYLOAD;
+				free_payload = true;
+				pkt_buf = gather_iov_to_buffer(iov, count, payload_len, offset);
+			}
 
 			if (!pkt_buf) {
 				UET_API_ERR("TX: Msg Buffer is null");
@@ -5777,12 +5801,7 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
 					  next_hdr, ses, ses_len,
 					  pkt_buf, pkt_len, false);
 
-		/* The iov and segment paths each build the packet payload in
-		 * a buffer of their own; the contiguous path points straight
-		 * into the caller's buffer and must not be freed.
-		 */
-		if ((tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_IOV) ||
-		    (tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_SEG))
+		if (free_payload)
 			free(pkt_buf);
 
 		if (rc == FI_SUCCESS) {
