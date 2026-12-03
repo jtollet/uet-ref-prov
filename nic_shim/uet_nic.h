@@ -37,6 +37,7 @@
 
 struct uet_mr_buf_desc;
 struct uet_instance;
+struct uet_nic;
 struct uet_ep;
 struct fi_info;
 
@@ -89,6 +90,23 @@ struct uet_nic_tx_buffer {
 	size_t capacity;
 	uint32_t token;
 };
+
+#define UET_NIC_TX_BATCH_MAX 256
+struct uet_nic_tx_batch_ops {
+	int (*prepare)(struct uet_nic *, struct uet_nic_tx_buffer *,
+		       size_t ip_offset, size_t frame_len);
+	void (*submit)(struct uet_nic *, const uint32_t *tokens, size_t count);
+};
+
+/*
+ * Register before creating endpoints. prepare validates and finalizes
+ * one acquired buffer. On failure the caller must cancel the buffer.
+ * On success submit consumes the prepared token. submit accepts all
+ * tokens in order, with 1 <= count <= UET_NIC_TX_BATCH_MAX. The tokens
+ * array is valid only for the duration of the call.
+ */
+int uet_pds_set_tx_batch_ops(struct uet_instance *uet,
+			     const struct uet_nic_tx_batch_ops *ops);
 
 static inline void uet_nic_release_rx_buffer(
 	const struct uet_nic_rx_release *release, uint8_t *data)
