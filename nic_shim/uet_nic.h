@@ -80,6 +80,16 @@ struct uet_nic_rx_buffer {
 	struct uet_nic_rx_release release;
 };
 
+/* Private ABI shared with the VPP context adapter. */
+#define UET_NIC_TX_BUFFER_API_VERSION 1
+unsigned int uet_nic_tx_buffer_api_version(void);
+
+struct uet_nic_tx_buffer {
+	uint8_t *data;
+	size_t capacity;
+	uint32_t token;
+};
+
 static inline void uet_nic_release_rx_buffer(
 	const struct uet_nic_rx_release *release, uint8_t *data)
 {
@@ -162,6 +172,16 @@ struct uet_nic {
 	int (*nic_rx_acquire)(struct uet_nic *nic,
 			      struct uet_nic_rx_buffer *buffer);
 	unsigned int rx_progress_budget; /* 0/1: one frame per progress */
+	/* Optional set of three callbacks, called on the progress owner.
+	 * A successful submit consumes the buffer. After a failed submit,
+	 * cancel returns the reservation to the NIC. The caller retains no
+	 * reference to submitted storage for transport retransmissions.
+	 */
+	int (*nic_tx_acquire)(struct uet_nic *, size_t,
+			      struct uet_nic_tx_buffer *);
+	int (*nic_tx_submit)(struct uet_nic *, struct uet_nic_tx_buffer *,
+			     size_t ip_offset, size_t frame_len);
+	void (*nic_tx_cancel)(struct uet_nic *, struct uet_nic_tx_buffer *);
 };
 
 /*********************************************************************

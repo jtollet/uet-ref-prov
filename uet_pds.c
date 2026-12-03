@@ -151,6 +151,9 @@ struct uet_pdc_pkt {
 	struct uet_parsed_pkt ack_pp;
 	bool                  ack_parsed;
 	struct uet_nic_rx_release rx_release;
+	const uint8_t        *replay_payload;
+	uint16_t              replay_header_len;
+	uint8_t               replay_header[];
 };
 
 /* The PDC key used for hash table lookups. */
@@ -434,12 +437,12 @@ static void uet_pds_close_pdc_in_error(struct uet_instance *uet,
 /*                       Security and NIC Shim APIs                         */
 /****************************************************************************/
 
-static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
-			      struct uet_pdc *pdc,
-			      struct uet_pdc_pkt *pdc_pkt,
-			      bool tx_pkt, /* false = tx_ack */
-			      bool is_rtx)
+static int uet_pds_send_pkt(struct uet_instance *uet, struct uet_pdc *pdc,
+			    struct uet_pdc_pkt *pdc_pkt, bool tx_pkt,
+			    bool is_rtx, struct uet_nic_tx_buffer *tx_buffer)
 {
+	struct uet_nic *nic = UET_NIC(uet);
+	struct uet_parsed_pkt tx_pp;
 	uint8_t *pkt_buf;
 	int pkt_buf_len;
 	uint8_t **pkt;
@@ -477,7 +480,11 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
 	 * debug then do it now.
 	 */
 	if (pdc->sec_enabled == false) {
-		if (*pp_parsed == false) {
+		if (tx_buffer) {
+			pkt = &tx_buffer->data;
+			pp = &tx_pp;
+		}
+		if (tx_buffer || *pp_parsed == false) {
 			rc = uet_parse_pkt(uet, *pkt, *pkt_len, pp);
 			if (rc != 0) {
 				UET_PDS_ERR("malformed %s packet",
@@ -485,7 +492,10 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
 				return rc;
 			}
 
-			*pp_parsed = true;
+			if (tx_buffer)
+				pdc_pkt->pkt_pp.pds_clear_psn = pp->pds_clear_psn;
+			else
+				*pp_parsed = true;
 		}
 
 		/* calculate the CRC (include src/dst IP and UDP) */
@@ -509,7 +519,16 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
 			UET_PDS_ERR("PDC %u PSN %u random drop %s packet!",
 				    pdc->pdc_id, pp->pds_psn,
 				    (tx_pkt) ? "Tx" : "ACK");
+			if (tx_buffer)
+				nic->nic_tx_cancel(nic, tx_buffer);
 			return 0;
+		}
+
+		if (tx_buffer) {
+			uet_pds_pkt_dbg(uet, pp, true, is_rtx ?
+					"TX PACKET (retransmit)" : "TX PACKET");
+			return nic->nic_tx_submit(nic, tx_buffer,
+				(uint8_t *)pp->ip - tx_buffer->data, new_pkt_len);
 		}
 
 		if (imp_shim_is_enabled())
@@ -595,6 +614,14 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
 				       new_pkt_len);
 
 	return uet_nic_tx_pkt(UET_NIC(uet), new_pkt, pp->ip, new_pkt_len);
+}
+
+static inline int uet_pds_sec_tx_pkt(struct uet_instance *uet,
+				    struct uet_pdc *pdc,
+				    struct uet_pdc_pkt *pdc_pkt,
+				    bool tx_pkt, bool is_rtx)
+{
+	return uet_pds_send_pkt(uet, pdc, pdc_pkt, tx_pkt, is_rtx, NULL);
 }
 
 /*
@@ -1949,6 +1976,7 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 {
 	struct uet_pds_state *state = uet_ep->pds;
 	struct uet_instance *uet;
+	struct uet_nic_tx_buffer tx_buffer;
 	struct uet_av_entry *av_entry;
 	struct uet_pdc_pkt *pdc_pkt;
 	uet_pds_pkt_type_t pds_pkt_type;
@@ -1961,6 +1989,7 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 	int rc, hdr_len, tx_bm_idx;
 	bool map_msg_id = false;
 	bool mapped_msg_id = false;
+	bool direct_tx;
 
 	uet = uet_ep->uet_domain->uet;
 	av_entry = (struct uet_av_entry *)dst_addr_handle;
@@ -2105,18 +2134,39 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 	 * - add support for gather iov send
 	 */
 
-	pdc_pkt = uet_pds_alloc_pdc_pkt(uet->nic.max_pkt_size *
-					((pdc->sec_enabled) ? 2 : 1), 0);
-	if (pdc_pkt == NULL)
-		return -ENOMEM;
-
-	/* reserve head space for security header if needed */
-	pdc_pkt->pkt = (pdc->sec_enabled)
-			? (pdc_pkt->pkt_buf + UET_SEC_MAX_HDR_LEN)
-			: pdc_pkt->pkt_buf;
-
 	ip_hdr_size = (pdc->is_ipv6) ? sizeof(struct ipv6hdr) :
 				       sizeof(struct iphdr);
+	hdr_len = sizeof(struct ethhdr) + ip_hdr_size +
+		  sizeof(struct uet_entropy) + sizeof(struct uet_pds_req) +
+		  ses_len;
+	direct_tx = uet->nic.nic_tx_acquire && pkt_len &&
+		    (flags & UET_PDS_FLAG_STABLE_PAYLOAD) &&
+		    !pdc->sec_enabled && !imp_shim_is_enabled();
+	if (direct_tx) {
+		rc = uet->nic.nic_tx_acquire(&uet->nic,
+					     hdr_len + pkt_len + CRC_LEN,
+					     &tx_buffer);
+		if (rc != 0)
+			return rc;
+		pdc_pkt = calloc(1, sizeof(*pdc_pkt) + hdr_len);
+		if (!pdc_pkt) {
+			uet->nic.nic_tx_cancel(&uet->nic, &tx_buffer);
+			return -ENOMEM;
+		}
+		pdc_pkt->pkt = tx_buffer.data;
+		memset(pdc_pkt->pkt, 0, hdr_len);
+		pdc_pkt->replay_payload = pkt;
+		pdc_pkt->replay_header_len = hdr_len;
+	} else {
+		pdc_pkt = uet_pds_alloc_pdc_pkt(uet->nic.max_pkt_size *
+					       (pdc->sec_enabled ? 2 : 1), 0);
+		if (!pdc_pkt)
+			return -ENOMEM;
+
+		/* Reserve space for the security header if needed. */
+		pdc_pkt->pkt = pdc_pkt->pkt_buf +
+			(pdc->sec_enabled ? UET_SEC_MAX_HDR_LEN : 0);
+	}
 
 	uet_build_eth_hdr((struct ethhdr *)pdc_pkt->pkt,
 			  pdc->dst_mac_addr, pdc->src_mac_addr,
@@ -2131,12 +2181,6 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 					 sizeof(struct uet_entropy));
 	ses_hdr = (pds_hdr + 1);
 	payload = ((uint8_t *)ses_hdr + ses_len);
-
-	hdr_len = (sizeof(struct ethhdr) +
-		   ip_hdr_size +
-		   sizeof(struct uet_entropy) +
-		   sizeof(struct uet_pds_req) +
-		   ses_len);
 
 	pdc_pkt->pkt_len = (hdr_len + pkt_len);
 
@@ -2223,16 +2267,15 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 	    !bm_set(pdc->tx_bm, tx_bm_idx, pdc_pkt)) {
 		UET_PDS_ERR("PDC %u cannot track PSN %u at tx_bm index %d",
 			    pdc->pdc_id, pdc_pkt->psn, tx_bm_idx);
-		uet_pds_free_pdc_pkt(pdc_pkt);
-		return -EIO;
+		rc = -EIO;
+		goto cancel_tx;
 	}
 
 	if (map_msg_id) {
 		rc = uet_pdsm_map_msgid_pdc(state, msg_id, pdc);
 		if (rc != 0) {
 			bm_unset(pdc->tx_bm, tx_bm_idx);
-			uet_pds_free_pdc_pkt(pdc_pkt);
-			return rc;
+			goto cancel_tx;
 		}
 
 		pdc->active_msg_id = msg_id;
@@ -2241,7 +2284,14 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 	}
 
 	/* send the packet */
-	rc = uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, false);
+	if (direct_tx) {
+		/* Keep the canonical headers before VPP translates IDs and
+		 * takes sole ownership of the frame. */
+		memcpy(pdc_pkt->replay_header, tx_buffer.data, hdr_len);
+		pdc_pkt->pkt = NULL;
+		rc = uet_pds_send_pkt(uet, pdc, pdc_pkt, true, false, &tx_buffer);
+	} else
+		rc = uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, false);
 	if (rc != 0) {
 		bm_unset(pdc->tx_bm, tx_bm_idx);
 		if (mapped_msg_id) {
@@ -2251,8 +2301,7 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 				UET_PDS_ERR("PDC %u failed to roll back msg_id %u",
 					    pdc->pdc_id, msg_id);
 		}
-		uet_pds_free_pdc_pkt(pdc_pkt);
-		return rc;
+		goto cancel_tx;
 	}
 
 	pdc->next_psn++;
@@ -2263,7 +2312,8 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 	pdc->clear_pending_time = 0;
 
 	/* the packet was sent successfully */
-	uet_pds_pkt_dbg(uet, &pdc_pkt->pkt_pp, true, "TX PACKET");
+	if (!direct_tx)
+		uet_pds_pkt_dbg(uet, &pdc_pkt->pkt_pp, true, "TX PACKET");
 
 	/* set this packet in the tx_bm */
 	UET_PDS_DBG("PDC %u tx_bm: base=%u clear_psn=%u psn=%u SET bit=%u",
@@ -2325,6 +2375,49 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
 	}
 
 	return 0;
+
+cancel_tx:
+	if (direct_tx)
+		uet->nic.nic_tx_cancel(&uet->nic, &tx_buffer);
+	uet_pds_free_pdc_pkt(pdc_pkt);
+	return rc;
+}
+
+static struct uet_pds_req *uet_pds_tx_req_header(struct uet_pdc *pdc,
+					 struct uet_pdc_pkt *pdc_pkt)
+{
+	size_t ip_hdr_size = pdc->is_ipv6 ? sizeof(struct ipv6hdr) :
+					   sizeof(struct iphdr);
+
+	if (!pdc_pkt->replay_header_len)
+		return (struct uet_pds_req *)pdc_pkt->pkt_pp.pds;
+	return (struct uet_pds_req *)(pdc_pkt->replay_header +
+		sizeof(struct ethhdr) + ip_hdr_size + sizeof(struct uet_entropy));
+}
+
+static int uet_pds_retransmit(struct uet_instance *uet, struct uet_pdc *pdc,
+			      struct uet_pdc_pkt *pdc_pkt)
+{
+	struct uet_nic *nic = UET_NIC(uet);
+	struct uet_nic_tx_buffer tx_buffer;
+	size_t hdr_len = pdc_pkt->replay_header_len;
+	int rc;
+
+	if (!hdr_len)
+		return uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, true);
+
+	rc = nic->nic_tx_acquire(nic, pdc_pkt->pkt_len + CRC_LEN, &tx_buffer);
+	if (rc != 0)
+		return rc;
+	memcpy(tx_buffer.data, pdc_pkt->replay_header, hdr_len);
+	memcpy(tx_buffer.data + hdr_len, pdc_pkt->replay_payload,
+	       pdc_pkt->pkt_len - hdr_len);
+	rc = uet_pds_send_pkt(uet, pdc, pdc_pkt, true, true, &tx_buffer);
+	if (rc != 0)
+		nic->nic_tx_cancel(nic, &tx_buffer);
+	else
+		UET_PDS_INFO("TX rebuilt packet for retransmission");
+	return rc;
 }
 
 static int uet_pds_rtx_pkt(struct uet_instance *uet,
@@ -2351,14 +2444,14 @@ static int uet_pds_rtx_pkt(struct uet_instance *uet,
 		return -EAGAIN;
 
 	/* set the retransmit flag in the PDS header */
-	pds_hdr = (struct uet_pds_req *)pdc_pkt->pkt_pp.pds;
+	pds_hdr = uet_pds_tx_req_header(pdc, pdc_pkt);
 	pds_hdr->prlg.type_next_flags |=
 		htons((UET_PDS_REQ_FLAGS_RETX << UET_PDS_FLAGS_SHIFT) |
 		      (UET_PDS_REQ_FLAGS_AR << UET_PDS_FLAGS_SHIFT));
 	pdc_pkt->pkt_pp.pds_flags |= UET_PDS_REQ_FLAGS_RETX;
 
 	/* retransmit the packet */
-	rc = uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, true);
+	rc = uet_pds_retransmit(uet, pdc, pdc_pkt);
 	if (rc != 0)
 		return rc;
 
@@ -2366,7 +2459,8 @@ static int uet_pds_rtx_pkt(struct uet_instance *uet,
 
 	pdc_pkt->tx_retry_cnt++;
 
-	uet_pds_pkt_dbg(uet, &pdc_pkt->pkt_pp, true, "TX PACKET (retransmit)");
+	if (!pdc_pkt->replay_header_len)
+		uet_pds_pkt_dbg(uet, &pdc_pkt->pkt_pp, true, "TX PACKET (retransmit)");
 
 	return 0;
 }
@@ -3477,12 +3571,12 @@ static int uet_pds_reestablish_start_psn(struct uet_instance *uet,
 		pdc_pkt->psn += delta;
 		pdc_pkt->pkt_pp.pds_psn = pdc_pkt->psn;
 
-		pds_hdr = (struct uet_pds_req *)pdc_pkt->pkt_pp.pds;
+		pds_hdr = uet_pds_tx_req_header(pdc, pdc_pkt);
 		pds_hdr->psn = htonl(pdc_pkt->psn);
 
 		pdc_pkt->tx_retry_cnt = 0;
 
-		if (uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, true) != 0)
+		if (uet_pds_retransmit(uet, pdc, pdc_pkt) != 0)
 			UET_PDS_ERR("PDC %u re-drive Tx failed (PSN %u)",
 				    pdc->pdc_id, pdc_pkt->psn);
 	}
