@@ -751,6 +751,17 @@ int uet_ep_context_route(uet_ep_handle_t parent, void *frame, size_t len,
 			 uet_ep_handle_t *context);
 int uet_ep_context_rx(uet_ep_handle_t context, const void *frame, size_t len);
 
+struct uet_nic_rx_buffer;
+/*
+ * Submit a writable RX buffer on the context owner. A descriptor with data
+ * and a release callback transfers the buffer on every return, including
+ * errors. Keep the storage valid until the callback. The descriptor itself
+ * is only read during this call. Close the context on its owner to return
+ * any buffers still held by PDS.
+ */
+int uet_ep_context_rx_borrow(uet_ep_handle_t context,
+			     const struct uet_nic_rx_buffer *buffer);
+
 /*
  * called when a scalable endpoint is created
  *
