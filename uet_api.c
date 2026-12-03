@@ -6113,8 +6113,9 @@ static ssize_t uet_recv_api_common(
 
 	if (uet_ep->context_slots)
 		return -FI_EBUSY;
-	if (uet_ep->parent && (recv_api != UET_RECV_API ||
-	    uet_ep->ep_state != UET_EP_ENABLED || mr_handle || seg))
+	if (uet_ep->parent &&
+	    ((recv_api != UET_RECV_API && recv_api != UET_TRECV_API) ||
+	     uet_ep->ep_state != UET_EP_ENABLED || mr_handle || seg))
 		return -FI_ENOSYS;
 
 	/* check that rx completion queue is bound to endpoint */
@@ -6305,10 +6306,11 @@ static ssize_t uet_send_req_api_common(
 
 	if (uet_ep->context_slots)
 		return -FI_EBUSY;
-	if (uet_ep->parent && (send_req_api != UET_SEND_API ||
-	    uet_ep->ep_state != UET_EP_ENABLED || mr_handle || seg ||
-	    !av_entry || uet_addr_is_ipv6(av_entry->addr) ||
-	    av_entry->addr->fa.v4 != uet_ep->peer_ipv4))
+	if (uet_ep->parent &&
+	    ((send_req_api != UET_SEND_API && send_req_api != UET_TSEND_API) ||
+	     uet_ep->ep_state != UET_EP_ENABLED || mr_handle || seg ||
+	     !av_entry || uet_addr_is_ipv6(av_entry->addr) ||
+	     av_entry->addr->fa.v4 != uet_ep->peer_ipv4))
 		return -FI_ENOSYS;
 	if (av_entry && av_entry->context != (uet_ep->parent ? uet_ep : NULL))
 		return -FI_EINVAL;
@@ -6373,7 +6375,9 @@ static ssize_t uet_send_req_api_common(
 		}
 	}
 
-	if (uet_ep->parent && msg_len >= uet->msg_rndz_size) {
+	if (uet_ep->parent &&
+	    (send_req_api == UET_TSEND_API ? msg_len > UET_CONTEXT_MAX_TAGGED_SIZE :
+	     msg_len >= uet->msg_rndz_size)) {
 		free(iov_handle);
 		return -FI_EMSGSIZE;
 	}
