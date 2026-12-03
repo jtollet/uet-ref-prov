@@ -4524,6 +4524,20 @@ exit_err:
 	return rc;
 }
 
+int uet_ep_context_set_rx_start(uet_ep_handle_t ep_handle,
+			      unsigned int first_rx_slot)
+{
+	struct uet_ep *parent = ep_handle;
+
+	if (!parent || parent->parent || !parent->context_slots ||
+	    first_rx_slot >= parent->context_slots)
+		return -FI_EINVAL;
+	if (parent->ever_enabled)
+		return -FI_EBUSY;
+	parent->rx_context_start = first_rx_slot;
+	return FI_SUCCESS;
+}
+
 static struct uet_ep *uet_pds_context_owner(struct uet_ep *parent,
 					    const struct uet_parsed_pkt *pp)
 {
@@ -4541,7 +4555,10 @@ static struct uet_ep *uet_pds_context_owner(struct uet_ep *parent,
 
 		if (!source_id)
 			return NULL;
-		for (unsigned int i = 0; i < parent->context_slots; i++) {
+		if (parent->rx_context_start)
+			hash = source_id / UET_PDC_MAX;
+		for (unsigned int i = parent->rx_context_start;
+		     i < parent->context_slots; i++) {
 			struct uet_context_slot *slot = &parent->peer_contexts[i];
 
 			/* Keep closed slots in the hash to preserve other owners. */

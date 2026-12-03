@@ -735,6 +735,14 @@ int uet_getname(uet_ep_handle_t ep_handle, struct uet_addr *uet_addr);
 int uet_ep_context_open(uet_ep_handle_t parent, uint32_t peer_ipv4,
 			uet_ep_handle_t *context);
 /*
+ * Reserve slots below first_rx_slot for locally initiated PDCs. Call after
+ * creating the contexts and before enabling them. New inbound PDCs select
+ * among the remaining slots for the peer using the source PDC pool index.
+ * Zero restores the default hash across all matching slots.
+ */
+int uet_ep_context_set_rx_start(uet_ep_handle_t parent,
+			      unsigned int first_rx_slot);
+/*
  * Create a destination handle for SEND on this context only. Insert on the
  * control thread before enabling any context. Keep addr valid and unchanged
  * until uet_av_remove(). Stop ingress and drain and stop the worker before

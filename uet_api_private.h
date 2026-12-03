@@ -690,6 +690,7 @@ struct uet_ep {
 	unsigned int retx_seed;          /* retry jitter on the owning worker */
 	bool ever_enabled;
 	unsigned int context_slots;
+	unsigned int rx_context_start; /* first slot eligible for new RX PDCs */
 	unsigned int live_contexts;
 	struct uet_context_slot *peer_contexts;
 	size_t context_av_count;
