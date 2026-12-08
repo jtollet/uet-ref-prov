@@ -29,7 +29,6 @@
 #include "uet_ref_hw.h"
 
 #include "uet_ref.h"
-#include "uet_ref_ring_cons.h"
 
 static const struct verbs_match_ent hca_table[] = {
 	VERBS_DRIVER_ID(RDMA_DRIVER_UET_REF),
