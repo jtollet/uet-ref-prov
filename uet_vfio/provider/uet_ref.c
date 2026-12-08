@@ -1389,6 +1389,14 @@ static void uet_ref_cq_detach_qp(struct uet_ref_cq *cq,
 	}
 }
 
+/* RU completions may be unordered. Keep the furthest reported consumption
+ * position, including across uint32_t wrap. A ring has fewer than 2^31 entries.
+ */
+uint32_t uet_ref_ring_cons_advance(uint32_t current, uint32_t reported)
+{
+	return (int32_t)(reported - current) > 0 ? reported : current;
+}
+
 /* account for one completion against the QP ring it came from */
 static void uet_ref_cq_release(struct uet_ref_cq *cq,
 			       const struct uet_ref_hw_cqe *c)
